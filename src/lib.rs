@@ -6,6 +6,7 @@
 //! See spec/17 for the contract this wraps.
 
 use serde_json::Value;
+use std::fmt;
 
 /// The library version reported in the `User-Agent` header.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -14,6 +15,42 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const BASE_URL: &str = "https://optimly.ai";
 
 const LLMS_TXT_PATH: &str = "/llms.txt";
+
+/// Errors from the BrandComm surface: a transport failure, a response body that
+/// is not the NDJSON the contract promises, or a missing token line.
+#[derive(Debug)]
+pub enum Error {
+    /// The HTTP request failed or answered a non-success status.
+    Http(reqwest::Error),
+    /// A line of the response body was not valid JSON.
+    Json(serde_json::Error),
+    /// The body did not have the shape the endpoint promises.
+    UnexpectedResponse(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Http(e) => write!(f, "{e}"),
+            Error::Json(e) => write!(f, "invalid ndjson: {e}"),
+            Error::UnexpectedResponse(msg) => write!(f, "unexpected brandcomm response: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<reqwest::Error> for Error {
+    fn from(e: reqwest::Error) -> Self {
+        Error::Http(e)
+    }
+}
+
+impl From<serde_json::Error> for Error {
+    fn from(e: serde_json::Error) -> Self {
+        Error::Json(e)
+    }
+}
 
 /// Scaffold entry point, replaced by the HTTP client in the next step.
 #[must_use]
@@ -146,7 +183,7 @@ fn parse_ndjson(text: &str) -> Result<Vec<Value>, serde_json::Error> {
 pub async fn create_brandcomm(
     brand_id: &str,
     message: &str,
-) -> Result<(String, Option<String>, Vec<Value>), reqwest::Error> {
+) -> Result<(String, Option<String>, Vec<Value>), Error> {
     create_brandcomm_from(BASE_URL, brand_id, message).await
 }
 
@@ -154,7 +191,7 @@ async fn create_brandcomm_from(
     base_url: &str,
     brand_id: &str,
     message: &str,
-) -> Result<(String, Option<String>, Vec<Value>), reqwest::Error> {
+) -> Result<(String, Option<String>, Vec<Value>), Error> {
     let resp = client()?
         .post(format!("{base_url}/brandcomm"))
         .form(&[("b", brand_id), ("m", message)])
@@ -163,19 +200,24 @@ async fn create_brandcomm_from(
         .error_for_status()?
         .text()
         .await?;
-    let lines = parse_ndjson(&resp).expect("valid ndjson");
-    let first = lines.first().expect("token line");
-    let token = first["token"].as_str().expect("token").to_string();
+    let lines = parse_ndjson(&resp)?;
+    let first = lines
+        .first()
+        .ok_or_else(|| Error::UnexpectedResponse("missing token line".to_string()))?;
+    let token = first["token"]
+        .as_str()
+        .ok_or_else(|| Error::UnexpectedResponse("missing token".to_string()))?
+        .to_string();
     let url = first["url"].as_str().map(ToString::to_string);
     Ok((token, url, lines[1..].to_vec()))
 }
 
 /// Read a BrandComm thread by token.
-pub async fn get_brandcomm(token: &str) -> Result<Vec<Value>, reqwest::Error> {
+pub async fn get_brandcomm(token: &str) -> Result<Vec<Value>, Error> {
     get_brandcomm_from(BASE_URL, token).await
 }
 
-async fn get_brandcomm_from(base_url: &str, token: &str) -> Result<Vec<Value>, reqwest::Error> {
+async fn get_brandcomm_from(base_url: &str, token: &str) -> Result<Vec<Value>, Error> {
     let mut url = reqwest::Url::parse(base_url).expect("base url");
     url.set_path("/brandcomm");
     url.query_pairs_mut().append_pair("token", token);
@@ -186,7 +228,7 @@ async fn get_brandcomm_from(base_url: &str, token: &str) -> Result<Vec<Value>, r
         .error_for_status()?
         .text()
         .await?;
-    Ok(parse_ndjson(&resp).expect("valid ndjson"))
+    Ok(parse_ndjson(&resp)?)
 }
 
 /// Append a message to a BrandComm thread; optionally close or reopen it.
@@ -194,7 +236,7 @@ pub async fn post_brandcomm(
     token: &str,
     message: &str,
     resolved: Option<bool>,
-) -> Result<Vec<Value>, reqwest::Error> {
+) -> Result<Vec<Value>, Error> {
     post_brandcomm_from(BASE_URL, token, message, resolved).await
 }
 
@@ -203,7 +245,7 @@ async fn post_brandcomm_from(
     token: &str,
     message: &str,
     resolved: Option<bool>,
-) -> Result<Vec<Value>, reqwest::Error> {
+) -> Result<Vec<Value>, Error> {
     let mut form: Vec<(&str, String)> =
         vec![("token", token.to_string()), ("m", message.to_string())];
     if let Some(value) = resolved {
@@ -217,7 +259,7 @@ async fn post_brandcomm_from(
         .error_for_status()?
         .text()
         .await?;
-    Ok(parse_ndjson(&resp).expect("valid ndjson"))
+    Ok(parse_ndjson(&resp)?)
 }
 
 #[cfg(test)]
@@ -298,5 +340,24 @@ mod tests {
         let messages = get_brandcomm_from(&base, "bc_test").await.expect("read");
         server.join().expect("server");
         assert_eq!(messages.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn brandcomm_bad_response_is_an_error_not_a_panic() {
+        // A 200 with a body that is not the promised NDJSON must return Err.
+        let (base, server) = serve_once(200, "not json\n");
+        let err = get_brandcomm_from(&base, "bc_test")
+            .await
+            .expect_err("malformed ndjson must be an error");
+        server.join().expect("server");
+        assert!(matches!(err, Error::Json(_)));
+
+        // A successful status with no token line must also be Err, not a panic.
+        let (base, server) = serve_once(201, "");
+        let err = create_brandcomm_from(&base, "id", "hi")
+            .await
+            .expect_err("missing token line must be an error");
+        server.join().expect("server");
+        assert!(matches!(err, Error::UnexpectedResponse(_)));
     }
 }
