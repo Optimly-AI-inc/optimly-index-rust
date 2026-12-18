@@ -3,14 +3,15 @@ name = "optimly"
 version = "0.0.1"
 edition = "2024"
 rust-version = "1.100"
-description = "Read-only client for the public Optimly Brand Index"
+description = "Client for the public Optimly Brand Index"
 license = "Apache-2.0"
 repository = "https://github.com/Optimly-AI-inc/optimly-index-rust"
 homepage = "https://optimly.ai"
 readme = "README.md"
 
 [dependencies]
-reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form"] }
+serde_json = "1"
 tokio = { version = "1", features = ["rt", "net", "time"] }
 
 [dev-dependencies]
