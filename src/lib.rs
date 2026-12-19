@@ -3,7 +3,6 @@
 //! Every index read is an anonymous HTTP GET against <https://optimly.ai>: no
 //! API key, token, or account. BrandComm is the one write surface: it starts or
 //! replies to a conversation with a brand and returns the thread as JSON Lines.
-//! See spec/17 for the contract this wraps.
 
 use serde_json::Value;
 use std::fmt;
